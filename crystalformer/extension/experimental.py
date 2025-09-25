@@ -218,6 +218,7 @@ def make_mcmc_step(base_params, n_max, atom_types, atom_mask=None, constraints=N
             return x, logp, key, num_accepts, temp
 
         def step(i, state):
+            jax.debug.print("Steps {x}",x=i)
             x, logp, key, num_accepts, temp = jax.lax.cond(i % (n_max+2) < n_max,
                                                             lambda _: update_a_xyz(i, state),
                                                             lambda _: update_lattice(i, state),

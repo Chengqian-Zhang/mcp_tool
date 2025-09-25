@@ -8,6 +8,11 @@ os.environ['OMP_NUM_THREADS']                 = '2'
 os.environ['DP_INTRA_OP_PARALLELISM_THREADS'] = '2'
 os.environ['DP_INTER_OP_PARALLELISM_THREADS'] = '2'
 
+import time
+from concurrent.futures import ThreadPoolExecutor
+from functools import lru_cache
+from monty.serialization import loadfn, dumpfn
+from pathlib import Path
 import jax
 import jax.numpy as jnp
 from jax.flatten_util import ravel_pytree
@@ -27,12 +32,25 @@ from crystalformer.extension.matgl_utils import make_forward_fn, revert
 
 from pymatgen.core import Structure
 from deepmd.infer.deep_property import DeepProperty
+from deepmd.infer.deep_pot import DeepPot
 from tempfile import TemporaryDirectory
 from subprocess import Popen
 from os import symlink
 from os.path import realpath, exists
 import argparse
 import torch
+
+import json, bz2
+import tempfile
+import pandas as pd
+import multiprocessing as mp
+from functools import partial
+from pymatgen.core import Structure
+from pymatgen.entries.computed_entries import ComputedStructureEntry
+from pymatgen.analysis.phase_diagram import PhaseDiagram
+from pymatgen.entries.compatibility import MaterialsProject2020Compatibility
+from pymatgen.io.vasp.sets import MPRelaxSet
+from pymatgen.io.vasp.inputs import Incar, Poscar
 
 def make_cond_forward_fn(batch_forward_fn, target_type: str = 'equal'):
     if target_type == 'equal':
@@ -155,25 +173,103 @@ def simple_property_forward(model, struc_list: Sequence[Structure]) -> np.ndarra
 
     return output.astype(np.float32)
 
-def sound_forward(model_forward_fn_list, struc_list: Sequence[Structure]):
-    density = [
-        float(struc.density) * 1e3 # g/cm^3 to kg/m^3
-        for struc in struc_list
-    ]
+# 预处理阶段（可缓存）
+# @lru_cache(maxsize=None)
+# def preprocess_ref_data(ref_data):
+#     return {
+#         entry['id']: {
+#             'data': entry['data'],
+#             'element_set': frozenset(entry['data']['elements'])
+#         }
+#         for entry in ref_data['entries']
+#     }
 
-    log_G, log_K = [forward_fn(struc_list) for forward_fn in model_forward_fn_list]
-    G_Pa = 10 ** log_G * 1e9  # GPa to Pa
-    K_Pa = 10 ** log_K * 1e9  # GPa to Pa
+def ehull_forward_fn(structure, energy, ref_data):
+    start_time = time.time()
+    comp = structure.composition
+    elements = set(ii.name for ii in comp.elements)
+    sys_name = sorted(list(elements))
+    sys_name = "-".join(sys_name)
 
-    # Longitudinal velocity
-    v_L = np.sqrt((K_Pa + (4/3) * G_Pa) / density)
+    entry_file = Path(f"/aisi-nas/zhangcq/ehull/entry/{sys_name}.json")
+    pd_file = Path(f"/aisi-nas/zhangcq/ehull/pd/{sys_name}.json")
+    if not pd_file.exists():
+        #print("------Saveing Entry-----")
+        entries = [entry for entry in ref_data['entries'] if set(entry['data']['elements']) <= elements]
+        dumpfn(entries, entry_file)
+        entries = [ComputedStructureEntry.from_dict(i) for i in entries]
+        #print("------Saveing Pd-----")
+        pd = PhaseDiagram(entries)
+        dumpfn(pd, pd_file)
+    else:
+        #print("------Loading Pd-----")
+        pd = loadfn(pd_file)
 
-    # Shear velocity
-    v_S = np.sqrt(G_Pa / density)
-    # Average velocity
-    v_m = (1/3 * (1/v_L**3 + 2/v_S**3)) ** (-1/3)
-    
-    return v_m
+    try:
+        entry = ComputedStructureEntry.from_dict({"structure": structure, "energy": energy, "correction": 0.0, "parameters": {}}) 
+        #print("ComputedStructureEntry_single:", time.time()-start_time)
+        ehull = pd.get_e_above_hull(entry, allow_negative=True)
+        #print("get_e_above_hull:", time.time()-start_time)
+        #print(f"Structure: {structure.formula}, E_hull: {ehull:.3f} eV/atom")
+    except Exception as e:
+        #print(f"Structure: {structure.formula}, E_hull: Error: {e}")
+        ehull = 1
+
+    return ehull
+
+def ehull_forward(model, partial_forward_fn, struc_list: Sequence[Structure]) -> np.ndarray:
+    def _pad_batch_structures(
+            strucs: Sequence[Structure]
+    ) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
+        """
+        Pads a list/tuple of pymatgen Structures to the largest atom count.
+        Returns
+        -------
+        coords   : (B, N_max, 3) float32
+        lattice  : (B, 3, 3)     float32
+        atom_Z   : (B, N_max)    int32      (padding == -1)
+        """
+        if len(strucs) == 0:
+            raise ValueError("Got an empty batch.")
+        B        = len(strucs)
+        natoms   = np.array([len(s) for s in strucs])
+        N_max    = max(len(s) for s in strucs)
+        coords   = np.zeros((B, N_max, 3), dtype=np.float32)        # pad 0
+        lattice  = np.zeros((B, 3, 3),     dtype=np.float32)        # one per struct
+        atom_Z   = np.full((B, N_max), 0, dtype=np.int32)           # pad 0
+        for i, s in enumerate(strucs):
+            n = natoms[i]
+            coords[i, :n] = s.cart_coords
+            atom_Z[i, :n] = s.atomic_numbers
+            lattice[i]    = s.lattice.matrix
+
+        atom_Z -= 1  # convert to 0-based indexing
+
+        return coords, lattice, atom_Z
+
+    cart_coords, lattice, atom_Z = _pad_batch_structures(struc_list)
+
+    # forward pass
+    n_struc = len(struc_list)
+
+    #torch.cuda.empty_cache()
+    output = model.eval(
+        cart_coords,
+        lattice,
+        atom_Z,
+        mixed_type=True
+    )[0].reshape(n_struc, -1)[:, 0]
+
+    # sync
+    torch.cuda.synchronize()
+    total_energy = output.astype(np.float32)
+
+    structures = struc_list
+
+    ehull_list = list(map(partial_forward_fn, structures, total_energy))
+    ehull_list = np.array(ehull_list).astype(np.float32)
+
+    return ehull_list
 
 def load_property_model(model_type: str):
     base_dir = '/opt/agents/'
@@ -183,38 +279,63 @@ def load_property_model(model_type: str):
             'shear_modulus',
             'bulk_modulus',
             'ambient_pressure',
-            'high_pressure'
+            'high_pressure',
         ],
         'hybrid': [
             'sound'
         ]
     }
 
-    if model_type in ava_model_dict['simple']:
-        if model_type.endswith("pressure"):
-            model_dir = f'{base_dir}/superconductor/models/{model_type}/'
-        else:
-            model_dir = f'{base_dir}/thermal_properties/models/{model_type}/'
-
-        model_file = f'{model_dir}/{os.listdir(model_dir)[0]}'
-        if model_type == 'high_pressure':
-            model = DeepProperty(model_file, auto_batch_size=True, head='tc')
-        else:
-            model = DeepProperty(model_file, auto_batch_size=True)
-
+    # hack
+    assert model_type in ["tc","ehull","ehull_direct"]
+    if model_type == "tc":
+        model_file = "/aisi-nas/zhangcq/workplace/250907_dpa3_prop_sigfue_pbesol_ph_0907_iter0_iter1_iter2_fold0_mae_steps10w_gpu1/model.ckpt-50000.pt"
+        model = DeepProperty(model_file, auto_batch_size=True)
         return lambda struc_list: simple_property_forward(model, struc_list)
-    elif model_type in ava_model_dict['hybrid']:
-        if model_type == 'sound':
-            model_forward_fn_list = [
-                load_property_model('shear_modulus'),
-                load_property_model('bulk_modulus')
-            ]
+    elif model_type == "ehull_direct":
+        model_file = "/aisi-nas/zhangcq/workplace/250921_dpa3_prop_sigfue_alex_ehull_fold0_mae_steps20w_gpu1/model.ckpt.pt"
+        model = DeepProperty(model_file, auto_batch_size=True)
+        return lambda struc_list: simple_property_forward(model, struc_list)
+    elif model_type == "ehull":
+        # DP(model="/aisi/zhangcq/models/DPA-3.1-3M-Omat24-alexandria-0929.pt",head="Omat24")
+        print("------Loading Ehull Model-----")
+        model_file = "/aisi/zhangcq/models/DPA-3.1-3M-Omat24-alexandria-0929.pt"
+        model = DeepPot(model_file, auto_batch_size=True, head="Omat24")
 
-            return lambda struc_list: sound_forward(model_forward_fn_list, struc_list)
-        else:
-            raise ValueError(f"Model type '{model_type}' is not supported in hybrid models. Available types: {ava_model_dict['hybrid']}")
+        print("------Loading Convexhull------")
+        with bz2.open("/aisi-nas/zhangcq/ref/convex_hull_pbe.json.bz2") as fh:
+            ref_data = json.loads(fh.read().decode('utf-8'))
+        partial_forward_fn = partial(ehull_forward_fn, ref_data=ref_data)
+
+        return lambda struc_list: ehull_forward(model, partial_forward_fn, struc_list)
     else:
         raise ValueError(f"Model type '{model_type}' is not supported. Available types: {ava_model_dict['simple'] + ava_model_dict['hybrid']}")
+   
+    # if model_type in ava_model_dict['simple']:
+    #     if model_type.endswith("pressure"):
+    #         model_dir = f'{base_dir}/superconductor/models/{model_type}/'
+    #     else:
+    #         model_dir = f'{base_dir}/thermal_properties/models/{model_type}/'
+
+    #     model_file = f'{model_dir}/{os.listdir(model_dir)[0]}'
+    #     if model_type == 'high_pressure':
+    #         model = DeepProperty(model_file, auto_batch_size=True, head='tc')
+    #     else:
+    #         model = DeepProperty(model_file, auto_batch_size=True)
+
+    #     return lambda struc_list: simple_property_forward(model, struc_list)
+    # elif model_type in ava_model_dict['hybrid']:
+    #     if model_type == 'sound':
+    #         model_forward_fn_list = [
+    #             load_property_model('shear_modulus'),
+    #             load_property_model('bulk_modulus')
+    #         ]
+
+    #         return lambda struc_list: sound_forward(model_forward_fn_list, struc_list)
+    #     else:
+    #         raise ValueError(f"Model type '{model_type}' is not supported in hybrid models. Available types: {ava_model_dict['hybrid']}")
+    # else:
+    #     raise ValueError(f"Model type '{model_type}' is not supported. Available types: {ava_model_dict['simple'] + ava_model_dict['hybrid']}")
             
 def init_cond_model(config):
     rand_key = jax.random.PRNGKey(config.seed)
@@ -305,19 +426,20 @@ def init_cond_model(config):
     
     return rand_key, cond_logp_fn, logp_fn, base_params, atom_mask
 
-def generate_sample(spacegroup, num_samples: int, temperature: float):
+def generate_sample(spacegroup, num_samples: int, temperature: float, seed: int):
     with TemporaryDirectory() as tmpdir:
         # 准备权重文件到临时目录
         symlink(realpath('model/mp20/epoch_003800.pkl'), f'{tmpdir}/epoch_003800.pkl')
 
         sub_process = Popen(
             [
-                'uv', 'run', 'python', './main.py',
+                'python3', './main.py',
                 '--optimizer', 'none',
                 '--restore_path', f'{tmpdir}/',
                 '--spacegroup', *[str(item) for item in spacegroup],
                 '--num_samples', str(num_samples),
-                '--temperature', str(temperature)
+                '--temperature', str(temperature),
+                '--seed', str(seed)
             ],
         )
 
@@ -371,6 +493,8 @@ def get_args():
     parser.add_argument('--init_sample_num', type=int, default=100,
                         help='Number of samples to initialize generation')
 
+    parser.add_argument('--seed', type=int, default=None, help='random seed to sample')
+
     # MCMC parameters
     parser.add_argument('--mc_steps', type=int, default=100,
                         help='Number of MCMC steps')
@@ -395,7 +519,7 @@ if __name__ == "__main__":
     config = Config(config_dict)
 
     print("\n======= Generate Samples =======")
-    # Wether smaple from random spacegroup
+    # Wether sample from random spacegroup
     if config.random_spacegroup_num > 0:
         spacegroup = np.random.choice(
             range(config.spacegroup[0], 231),
@@ -407,7 +531,8 @@ if __name__ == "__main__":
     G, L, XYZ, A, W = generate_sample(
         spacegroup=spacegroup,
         num_samples=config.init_sample_num,  # Number of samples to generate
-        temperature=config.init_sample_temperature  # Temperature for sampling
+        temperature=config.init_sample_temperature,  # Temperature for sampling
+        seed=config.seed # Random Seed
     )
 
     ################### MCMC ############################
@@ -423,8 +548,6 @@ if __name__ == "__main__":
     print ("W:\n", W)  # Wyckoff positions
     print ("L:\n", L)  # lattice
 
-    from time import time
-    start = time()
     temp = config.init_temp
     for i in range(config.decay_step):
         alpha = i/(config.decay_step-1)
@@ -435,7 +558,7 @@ if __name__ == "__main__":
                     mc_steps=config.mc_steps // config.decay_step,
                     mc_width=config.mc_width, temp=temp)
         print("i, temp, acc", i, temp, acc)
-    print("MCMC Time elapsed: ", time() - start)
+    #print("MCMC Time elapsed: ", time() - start)
 
     G, L, XYZ, A, W = x
 

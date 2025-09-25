@@ -7,6 +7,7 @@ import multiprocessing
 import math
 import pandas as pd
 import numpy as np 
+from tqdm import tqdm
 np.set_printoptions(threshold=np.inf)
 
 from crystalformer.src.utils import GLXYZAW_from_file, letter_to_number
@@ -151,9 +152,9 @@ else:
         else:
             atom_mask = jnp.zeros((args.atom_types), dtype=int) # we will do nothing to a_logit in sampling
             atom_mask = jnp.stack([atom_mask] * args.n_max, axis=0)
-            print(atom_mask)
+            #print(atom_mask)
     # print(f'there is total {jnp.sum(atom_mask)-1} elements')
-    print(atom_mask.shape)      
+    #print(atom_mask.shape)      
 
     if args.wyckoff is not None:
         idx = [letter_to_number(w) for w in args.wyckoff]
@@ -254,7 +255,7 @@ else:
     filename = os.path.join(output_path, f"{name}_{midfix}.{extension}")
     # loop over different spacegroup
     for spg in args.spacegroup:
-        for batch_idx in range(num_batches):
+        for batch_idx in tqdm(range(num_batches)):
             start_idx = batch_idx * args.batchsize
             end_idx = min(start_idx + args.batchsize, args.num_samples)
             n_sample = end_idx - start_idx
@@ -276,12 +277,12 @@ else:
                 key, subkey = jax.random.split(key)
                 L = update_lattice(subkey, G, XYZ, A, W)
             
-            print ("XYZ:\n", XYZ)  # fractional coordinate 
-            print ("A:\n", A)  # element type
-            print ("W:\n", W)  # Wyckoff positions
-            print ("M:\n", M)  # multiplicity 
-            print ("N:\n", M.sum(axis=-1)) # total number of atoms
-            print ("L:\n", L)  # lattice
+            #print ("XYZ:\n", XYZ)  # fractional coordinate 
+            #print ("A:\n", A)  # element type
+            #print ("W:\n", W)  # Wyckoff positions
+            #print ("M:\n", M)  # multiplicity 
+            #print ("N:\n", M.sum(axis=-1)) # total number of atoms
+            #print ("L:\n", L)  # lattice
             for a in A:
                 print([element_list[i] for i in a])
 
