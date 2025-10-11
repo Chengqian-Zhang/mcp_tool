@@ -13,6 +13,7 @@ from concurrent.futures import ThreadPoolExecutor
 from functools import lru_cache
 from monty.serialization import loadfn, dumpfn
 from pathlib import Path
+from IPython import embed
 import jax
 import jax.numpy as jnp
 from jax.flatten_util import ravel_pytree
@@ -123,6 +124,57 @@ class Config(object):
         # Set attributes from config
         for (key, value) in config.items():
             setattr(self, key, value)
+
+def direct_ehull_forward(model, struc_list: Sequence[Structure]) -> np.ndarray:
+    def _pad_batch_structures(
+            strucs: Sequence[Structure]
+    ) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
+        """
+        Pads a list/tuple of pymatgen Structures to the largest atom count.
+        Returns
+        -------
+        coords   : (B, N_max, 3) float32
+        lattice  : (B, 3, 3)     float32
+        atom_Z   : (B, N_max)    int32      (padding == -1)
+        """
+        if len(strucs) == 0:
+            raise ValueError("Got an empty batch.")
+        B        = len(strucs)
+        natoms   = np.array([len(s) for s in strucs])
+        N_max    = max(len(s) for s in strucs)
+        coords   = np.zeros((B, N_max, 3), dtype=np.float32)        # pad 0
+        lattice  = np.zeros((B, 3, 3),     dtype=np.float32)        # one per struct
+        atom_Z   = np.full((B, N_max), 0, dtype=np.int32)           # pad 0
+        for i, s in enumerate(strucs):
+            n = natoms[i]
+            coords[i, :n] = s.cart_coords
+            atom_Z[i, :n] = s.atomic_numbers
+            lattice[i]    = s.lattice.matrix
+
+        atom_Z -= 1  # convert to 0-based indexing
+
+        return coords, lattice, atom_Z, natoms
+    
+    cart_coords, lattice, atom_Z, natoms = _pad_batch_structures(struc_list)
+
+    # forward pass
+    n_struc = len(struc_list)
+
+    torch.cuda.empty_cache()
+    energy = model.eval(
+        cart_coords,
+        lattice,
+        atom_Z,
+        mixed_type=True
+    )[0].reshape(n_struc, -1)[:, 0]
+    assert energy.shape == natoms.shape
+    energy_per_atom = energy / natoms
+
+    # sync
+    torch.cuda.synchronize()
+
+    return energy_per_atom.astype(np.float32)
+
 
 def simple_property_forward(model, struc_list: Sequence[Structure]) -> np.ndarray:
     def _pad_batch_structures(
@@ -293,9 +345,13 @@ def load_property_model(model_type: str):
         model = DeepProperty(model_file, auto_batch_size=True)
         return lambda struc_list: simple_property_forward(model, struc_list)
     elif model_type == "ehull_direct":
-        model_file = "/aisi-nas/zhangcq/workplace/250921_dpa3_prop_sigfue_alex_ehull_fold0_mae_steps20w_gpu1/model.ckpt.pt"
-        model = DeepProperty(model_file, auto_batch_size=True)
-        return lambda struc_list: simple_property_forward(model, struc_list)
+        # model_file = "/aisi-nas/zhangcq/workplace/250921_dpa3_prop_sigfue_alex_ehull_fold0_mae_steps20w_gpu1/model.ckpt.pt"
+        # model = DeepProperty(model_file, auto_batch_size=True)
+        # return lambda struc_list: simple_property_forward(model, struc_list)
+        # using energy head, /natoms!!!!!!
+        model_file = "/aisi-nas/zhangcq/workplace/250927_dpa3_sigfue_alexandria_e_above_hull_steps200w_gpu4/model.ckpt.pt"
+        model = DeepPot(model_file, auto_batch_size=True)
+        return lambda struc_list: direct_ehull_forward(model, struc_list)
     elif model_type == "ehull":
         # DP(model="/aisi/zhangcq/models/DPA-3.1-3M-Omat24-alexandria-0929.pt",head="Omat24")
         print("------Loading Ehull Model-----")
@@ -433,7 +489,7 @@ def generate_sample(spacegroup, num_samples: int, temperature: float, seed: int)
 
         sub_process = Popen(
             [
-                'python3', './main.py',
+                'uv', 'run', 'python3', './main.py',
                 '--optimizer', 'none',
                 '--restore_path', f'{tmpdir}/',
                 '--spacegroup', *[str(item) for item in spacegroup],
@@ -574,6 +630,14 @@ if __name__ == "__main__":
     num_atoms = jnp.sum(M, axis=1)
 
     struc_list = list(map(revert, G, L, XYZ, A, W))
+    
+    primitive_struc_list = []
+    for single_stru in struc_list:
+        pri_single_stru = single_stru.get_primitive_structure()
+        primitive_struc_list.append(pri_single_stru)
+    assert len(struc_list) == len(primitive_struc_list)
+    del struc_list
+    struc_list = primitive_struc_list
 
     if not exists(config.output_path):
         os.makedirs(config.output_path)
